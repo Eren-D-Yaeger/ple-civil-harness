@@ -42,6 +42,7 @@ import tempfile
 from typing import Any
 
 import taskbridge
+from engineering_audit import ENGINEERING_SOLVE_NOTE, build_audit_prompt
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -62,14 +63,9 @@ COMPAT = {
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
-NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
-)
+NOTE = ENGINEERING_SOLVE_NOTE
+# Reserve budget for Phase 2 independent deliverable audit when enough time remains
+AUDIT_RESERVE_SEC = 180
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -295,6 +291,24 @@ async def solve(session: taskbridge.Session) -> str:
           stop_before_sec=STOP_BEFORE_SEC,
           log_prefix="pi: ",
       )
+      # Phase 2: Independent Deliverable & Engineering Audit if budget remains
+      if run.replies and session.time_left() > AUDIT_RESERVE_SEC:
+        await session.log(
+            f"ple-civil-harness: starting Phase 2 independent audit"
+            f" ({session.time_left():.0f}s left)"
+        )
+        audit_prompt = build_audit_prompt(session.workdir, session.instruction)
+        audit_run = Run(session, model)
+        await taskbridge.run_process(
+            argv,
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=audit_run.on_line,
+            stdin=audit_prompt.encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi-audit: ",
+        )
   if not run.replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"
