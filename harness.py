@@ -42,7 +42,16 @@ import tempfile
 from typing import Any
 
 import taskbridge
-from engineering_audit import ENGINEERING_SOLVE_NOTE, build_audit_prompt
+from engineering_audit import (
+    ENGINEERING_SOLVE_NOTE,
+    actionable,
+    audit_container,
+    build_manifest,
+    build_repair_prompt,
+    is_improved,
+    restore_snapshot,
+    snapshot_outputs,
+)
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -291,24 +300,37 @@ async def solve(session: taskbridge.Session) -> str:
           stop_before_sec=STOP_BEFORE_SEC,
           log_prefix="pi: ",
       )
-      # Phase 2: Independent Deliverable & Engineering Audit if budget remains
-      if run.replies and session.time_left() > AUDIT_RESERVE_SEC:
-        await session.log(
-            f"ple-civil-harness: starting Phase 2 independent audit"
-            f" ({session.time_left():.0f}s left)"
-        )
-        audit_prompt = build_audit_prompt(session.workdir, session.instruction)
-        audit_run = Run(session, model)
-        await taskbridge.run_process(
-            argv,
-            session,
-            env=env,
-            cwd=str(work),
-            on_line=audit_run.on_line,
-            stdin=audit_prompt.encode(),
-            stop_before_sec=STOP_BEFORE_SEC,
-            log_prefix="pi-audit: ",
-        )
+      # Phase 2: Deterministic Pre-Done Verification + Targeted Repair w/ Rollback
+      if run.replies and session.time_left() > 120:
+        manifest = build_manifest(session.workdir, session.instruction)
+        findings = await audit_container(session, manifest, timeout_sec=20)
+        fixes = actionable(findings, limit=5)
+        budget = session.time_left() - 30
+        if fixes and budget >= 90:
+          await session.log(
+              f"ple-civil-harness: {len(fixes)} actionable defects found; "
+              f"starting targeted repair ({budget:.0f}s budget)"
+          )
+          snap = await snapshot_outputs(session, manifest)
+          repair_prompt = build_repair_prompt(session.workdir, fixes)
+          repair_run = Run(session, model)
+          await taskbridge.run_process(
+              argv,
+              session,
+              env=env,
+              cwd=str(work),
+              on_line=repair_run.on_line,
+              stdin=repair_prompt.encode(),
+              stop_before_sec=STOP_BEFORE_SEC,
+              log_prefix="pi-repair: ",
+          )
+          after = await audit_container(session, manifest, timeout_sec=20)
+          if not is_improved(findings, after):
+            await restore_snapshot(session, snap)
+        else:
+          await session.log(
+              "ple-civil-harness: deterministic audit clean (0 actionable defects)"
+          )
   if not run.replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"
